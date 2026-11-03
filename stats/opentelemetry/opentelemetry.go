@@ -483,6 +483,40 @@ func (rm *registryMetrics) registerMetrics(metrics *stats.MetricSet, meter otelm
 	}
 }
 
+// IsMetricEnabled reports whether the metric described by desc is enabled,
+// i.e. whether an instrument was created for it when this registryMetrics was
+// initialized.
+func (rm *registryMetrics) IsMetricEnabled(desc *estats.MetricDescriptor) bool {
+	if _, ok := rm.intCounts[desc]; ok {
+		return true
+	}
+	if _, ok := rm.floatCounts[desc]; ok {
+		return true
+	}
+	if _, ok := rm.intHistos[desc]; ok {
+		return true
+	}
+	if _, ok := rm.floatHistos[desc]; ok {
+		return true
+	}
+	if _, ok := rm.intGauges[desc]; ok {
+		return true
+	}
+	if _, ok := rm.intUpDownCounts[desc]; ok {
+		return true
+	}
+	_, ok := rm.intObservableGauges[desc]
+	return ok
+}
+
+// isMetricEnabled reports whether mr is a *registryMetrics with the metric
+// described by desc enabled. It returns false if mr is nil, which is the case
+// for metrics handlers configured without a MeterProvider.
+func isMetricEnabled(mr estats.MetricsRecorder, desc *estats.MetricDescriptor) bool {
+	rm, ok := mr.(*registryMetrics)
+	return ok && rm.IsMetricEnabled(desc)
+}
+
 func (rm *registryMetrics) RecordInt64Count(handle *estats.Int64CountHandle, incr int64, labels ...string) {
 	desc := handle.Descriptor()
 	if ic, ok := rm.intCounts[desc]; ok {

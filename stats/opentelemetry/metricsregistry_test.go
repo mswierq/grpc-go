@@ -339,3 +339,83 @@ func (s) TestMetricsRegistryMetrics(t *testing.T) {
 		})
 	}
 }
+
+// TestIsMetricEnabled verifies that the OpenTelemetry client and server
+// metrics handlers report a registered non-per-call metric as enabled only if
+// it is part of the configured metrics and a MeterProvider is configured.
+func (s) TestIsMetricEnabled(t *testing.T) {
+	cleanup := internal.SnapshotMetricRegistryForTesting()
+	defer cleanup()
+
+	enabledHandle := estats.RegisterInt64Count(estats.MetricDescriptor{
+		Name:        "is-enabled-test-enabled-counter",
+		Description: "counter enabled in test",
+		Unit:        "int",
+		Default:     false,
+	})
+	disabledHandle := estats.RegisterFloat64Histo(estats.MetricDescriptor{
+		Name:        "is-enabled-test-disabled-histo",
+		Description: "histogram not enabled in test",
+		Unit:        "float",
+		Default:     false,
+	})
+	upDownHandle := estats.RegisterInt64UpDownCount(estats.MetricDescriptor{
+		Name:        "is-enabled-test-enabled-updown",
+		Description: "up-down counter enabled in test",
+		Unit:        "int",
+		Default:     false,
+	})
+	unregisteredDesc := &estats.MetricDescriptor{Name: "is-enabled-test-unregistered"}
+
+	type metricEnabler interface {
+		IsMetricEnabled(*estats.MetricDescriptor) bool
+	}
+
+	newHandlers := map[string]func(MetricsOptions) metricsRecorderForTest{
+		"client": newClientStatsHandler,
+		"server": newServerStatsHandler,
+	}
+	for side, newHandler := range newHandlers {
+		t.Run(side, func(t *testing.T) {
+			t.Run("with_meter_provider", func(t *testing.T) {
+				mp := otelmetric.NewMeterProvider(otelmetric.WithReader(otelmetric.NewManualReader()))
+				h := newHandler(MetricsOptions{
+					MeterProvider: mp,
+					Metrics:       DefaultMetrics().Add(enabledHandle.Name, upDownHandle.Name, unregisteredDesc.Name),
+				})
+				h.initializeMetrics()
+				e, ok := h.(metricEnabler)
+				if !ok {
+					t.Fatalf("%T does not implement IsMetricEnabled", h)
+				}
+				tests := []struct {
+					desc *estats.MetricDescriptor
+					want bool
+				}{
+					{desc: enabledHandle.Descriptor(), want: true},
+					{desc: upDownHandle.Descriptor(), want: true},
+					{desc: disabledHandle.Descriptor(), want: false},
+					{desc: unregisteredDesc, want: false},
+				}
+				for _, test := range tests {
+					if got := e.IsMetricEnabled(test.desc); got != test.want {
+						t.Errorf("IsMetricEnabled(%q) = %v, want %v", test.desc.Name, got, test.want)
+					}
+				}
+			})
+			t.Run("without_meter_provider", func(t *testing.T) {
+				h := newHandler(MetricsOptions{
+					Metrics: DefaultMetrics().Add(enabledHandle.Name),
+				})
+				h.initializeMetrics()
+				e, ok := h.(metricEnabler)
+				if !ok {
+					t.Fatalf("%T does not implement IsMetricEnabled", h)
+				}
+				if e.IsMetricEnabled(enabledHandle.Descriptor()) {
+					t.Errorf("IsMetricEnabled(%q) = true without a MeterProvider, want false", enabledHandle.Name)
+				}
+			})
+		})
+	}
+}

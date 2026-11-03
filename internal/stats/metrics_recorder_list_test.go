@@ -334,3 +334,113 @@ func (s *spyMetricsRecorder) RegisterAsyncReporter(estats.AsyncMetricReporter, .
 		s.cleanupCalledCount++
 	}
 }
+
+// enablingMetricsRecorder is a metrics recorder that reports only the metrics
+// in enabled as enabled.
+type enablingMetricsRecorder struct {
+	*stats.TestMetricsRecorder
+	enabled map[*estats.MetricDescriptor]bool
+}
+
+func (r *enablingMetricsRecorder) IsMetricEnabled(desc *estats.MetricDescriptor) bool {
+	return r.enabled[desc]
+}
+
+func newEnablingMetricsRecorder(descs ...*estats.MetricDescriptor) *enablingMetricsRecorder {
+	r := &enablingMetricsRecorder{
+		TestMetricsRecorder: stats.NewTestMetricsRecorder(),
+		enabled:             make(map[*estats.MetricDescriptor]bool),
+	}
+	for _, d := range descs {
+		r.enabled[d] = true
+	}
+	return r
+}
+
+// nonRecorderHandler is a stats handler that is not a metrics recorder. Its
+// methods are never called.
+type nonRecorderHandler struct {
+	gstats.Handler
+}
+
+// TestMetricsRecorderList_IsMetricEnabled verifies that the list reports a
+// metric as enabled if at least one of its recorders has it enabled, treating
+// recorders not implementing IsMetricEnabled as having only default metrics
+// enabled.
+func (s) TestMetricsRecorderList_IsMetricEnabled(t *testing.T) {
+	defaultDesc := &estats.MetricDescriptor{Name: "default_metric", Default: true}
+	nonDefaultDesc := &estats.MetricDescriptor{Name: "non_default_metric", Default: false}
+
+	tests := []struct {
+		name           string
+		handlers       []gstats.Handler
+		wantDefault    bool // IsMetricEnabled(defaultDesc)
+		wantNonDefault bool // IsMetricEnabled(nonDefaultDesc)
+	}{
+		{
+			name:           "no_handlers",
+			handlers:       nil,
+			wantDefault:    false,
+			wantNonDefault: false,
+		},
+		{
+			name:           "only_non_recorder_handlers",
+			handlers:       []gstats.Handler{nonRecorderHandler{}},
+			wantDefault:    false,
+			wantNonDefault: false,
+		},
+		{
+			name:           "recorder_without_IsMetricEnabled",
+			handlers:       []gstats.Handler{stats.NewTestMetricsRecorder()},
+			wantDefault:    true,
+			wantNonDefault: false,
+		},
+		{
+			name:           "recorder_with_nothing_enabled",
+			handlers:       []gstats.Handler{newEnablingMetricsRecorder()},
+			wantDefault:    false,
+			wantNonDefault: false,
+		},
+		{
+			name:           "recorder_with_non_default_metric_enabled",
+			handlers:       []gstats.Handler{newEnablingMetricsRecorder(nonDefaultDesc)},
+			wantDefault:    false,
+			wantNonDefault: true,
+		},
+		{
+			name:           "disabled_and_enabled_recorders",
+			handlers:       []gstats.Handler{newEnablingMetricsRecorder(), newEnablingMetricsRecorder(nonDefaultDesc)},
+			wantDefault:    false,
+			wantNonDefault: true,
+		},
+		{
+			name:           "disabled_recorder_and_recorder_without_IsMetricEnabled",
+			handlers:       []gstats.Handler{newEnablingMetricsRecorder(), stats.NewTestMetricsRecorder()},
+			wantDefault:    true,
+			wantNonDefault: false,
+		},
+		{
+			name:           "enabled_recorder_and_recorder_without_IsMetricEnabled",
+			handlers:       []gstats.Handler{newEnablingMetricsRecorder(nonDefaultDesc), stats.NewTestMetricsRecorder()},
+			wantDefault:    true,
+			wantNonDefault: true,
+		},
+		{
+			name:           "non_recorder_handler_and_enabled_recorder",
+			handlers:       []gstats.Handler{nonRecorderHandler{}, newEnablingMetricsRecorder(defaultDesc)},
+			wantDefault:    true,
+			wantNonDefault: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mrl := istats.NewMetricsRecorderList(test.handlers)
+			if got := mrl.IsMetricEnabled(defaultDesc); got != test.wantDefault {
+				t.Errorf("IsMetricEnabled(%q) = %v, want %v", defaultDesc.Name, got, test.wantDefault)
+			}
+			if got := mrl.IsMetricEnabled(nonDefaultDesc); got != test.wantNonDefault {
+				t.Errorf("IsMetricEnabled(%q) = %v, want %v", nonDefaultDesc.Name, got, test.wantNonDefault)
+			}
+		})
+	}
+}

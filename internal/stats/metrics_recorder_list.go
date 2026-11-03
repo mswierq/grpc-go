@@ -56,6 +56,29 @@ func verifyLabels(desc *estats.MetricDescriptor, labelsRecv ...string) {
 	}
 }
 
+// IsMetricEnabled reports whether at least one of the underlying metrics
+// recorders has the metric described by desc enabled. For recorders that do
+// not implement an IsMetricEnabled(*estats.MetricDescriptor) bool method, the
+// metric is considered enabled if it is enabled by default (desc.Default). If
+// the list contains no recorders, IsMetricEnabled returns false.
+//
+// Components can use this to avoid the cost of collecting metrics that will
+// not be recorded by any recorder.
+func (l *MetricsRecorderList) IsMetricEnabled(desc *estats.MetricDescriptor) bool {
+	for _, mr := range l.metricsRecorders {
+		if e, ok := mr.(interface {
+			IsMetricEnabled(*estats.MetricDescriptor) bool
+		}); ok {
+			if e.IsMetricEnabled(desc) {
+				return true
+			}
+		} else if desc.Default {
+			return true
+		}
+	}
+	return false
+}
+
 // RecordInt64Count records the measurement alongside labels on the int
 // count associated with the provided handle.
 func (l *MetricsRecorderList) RecordInt64Count(handle *estats.Int64CountHandle, incr int64, labels ...string) {

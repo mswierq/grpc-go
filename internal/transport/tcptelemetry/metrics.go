@@ -25,8 +25,26 @@ import (
 	"math"
 	"net"
 	"strconv"
+	"time"
 
 	estats "google.golang.org/grpc/experimental/stats"
+)
+
+var (
+	// ConnectionMetricsRecordInterval is the nominal interval at which
+	// per-connection metrics (collected via TCP_INFO) are recorded for each
+	// open connection. Each period is jittered. Per-connection metrics are
+	// additionally recorded once when the connection is closed.
+	//
+	// It must only be modified before any connections are wrapped (e.g. in
+	// tests).
+	ConnectionMetricsRecordInterval = 5 * time.Minute
+	// LatencyRecordPeriod is the number of writes between two writes sampled
+	// for per-write latency metrics.
+	//
+	// It must only be modified before any connections are wrapped (e.g. in
+	// tests).
+	LatencyRecordPeriod = 1000
 )
 
 // optionalLabels are the optional labels attached to all TCP telemetry

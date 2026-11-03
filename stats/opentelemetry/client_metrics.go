@@ -38,6 +38,12 @@ type clientMetricsHandler struct {
 	clientMetrics clientMetrics
 }
 
+// IsMetricEnabled reports whether the non-per-call metric described by desc is
+// enabled on this handler.
+func (h *clientMetricsHandler) IsMetricEnabled(desc *estats.MetricDescriptor) bool {
+	return isMetricEnabled(h.MetricsRecorder, desc)
+}
+
 func (h *clientMetricsHandler) initializeMetrics() {
 	// Will set no metrics to record, logically making this stats handler a
 	// no-op.
