@@ -49,6 +49,7 @@ import (
 	istatus "google.golang.org/grpc/internal/status"
 	isyscall "google.golang.org/grpc/internal/syscall"
 	"google.golang.org/grpc/internal/transport/networktype"
+	"google.golang.org/grpc/internal/transport/tcptelemetry"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
@@ -243,6 +244,16 @@ func NewHTTP2Client(connectCtx, ctx context.Context, addr resolver.Address, opts
 		return nil, connectionErrorf(true, err, "transport: Error while dialing: %v", err)
 	}
 
+	// tcpConn is the dialed connection, on which socket options are set.
+	tcpConn := conn
+	if len(opts.StatsHandlers) > 0 {
+		// Record TCP telemetry metrics (gRFC A80) for the connection. This
+		// happens before any other use of conn, so that the wrapper sees all
+		// the bytes written to the socket and is closed by the cleanups
+		// below.
+		conn = tcptelemetry.WrapConn(conn, istats.NewMetricsRecorderList(opts.StatsHandlers))
+	}
+
 	// Any further errors will close the underlying connection
 	defer func(conn net.Conn) {
 		if err != nil {
@@ -284,7 +295,7 @@ func NewHTTP2Client(connectCtx, ctx context.Context, addr resolver.Address, opts
 	}
 	keepaliveEnabled := false
 	if kp.Time != infinity {
-		if err = isyscall.SetTCPUserTimeout(conn, kp.Timeout); err != nil {
+		if err = isyscall.SetTCPUserTimeout(tcpConn, kp.Timeout); err != nil {
 			return nil, connectionErrorf(false, err, "transport: failed to set TCP_USER_TIMEOUT: %v", err)
 		}
 		keepaliveEnabled = true

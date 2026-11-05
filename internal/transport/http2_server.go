@@ -42,9 +42,11 @@ import (
 	"google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/grpcutil"
 	"google.golang.org/grpc/internal/pretty"
+	istats "google.golang.org/grpc/internal/stats"
 	istatus "google.golang.org/grpc/internal/status"
 	"google.golang.org/grpc/internal/syscall"
 	transportinternal "google.golang.org/grpc/internal/transport/internal"
+	"google.golang.org/grpc/internal/transport/tcptelemetry"
 	"google.golang.org/grpc/mem"
 
 	"google.golang.org/grpc/codes"
@@ -149,6 +151,24 @@ type http2Server struct {
 // underlying conn gets closed before the client preface could be read, it
 // returns a nil transport and a nil error.
 func NewServerTransport(conn net.Conn, config *ServerConfig) (_ ServerTransport, err error) {
+	// tcpConn is the accepted connection, on which socket options are set.
+	tcpConn := conn
+	if len(config.StatsHandlers) > 0 {
+		// Record TCP telemetry metrics (gRFC A80) for the connection. This
+		// happens before any other use of conn, so that the wrapper sees all
+		// the bytes written to the socket.
+		if wrapped := tcptelemetry.WrapConn(conn, istats.NewMetricsRecorderList(config.StatsHandlers)); wrapped != conn {
+			conn = wrapped
+			// The caller only closes the original connection on failure,
+			// which would not stop the wrapper. Connections dispatched away
+			// from gRPC are left open.
+			defer func() {
+				if err != nil && err != credentials.ErrConnDispatched {
+					wrapped.Close()
+				}
+			}()
+		}
+	}
 	var authInfo credentials.AuthInfo
 	rawConn := conn
 	if config.Credentials != nil {
@@ -242,7 +262,7 @@ func NewServerTransport(conn net.Conn, config *ServerConfig) (_ ServerTransport,
 		kp.Timeout = defaultServerKeepaliveTimeout
 	}
 	if kp.Time != infinity {
-		if err = syscall.SetTCPUserTimeout(rawConn, kp.Timeout); err != nil {
+		if err = syscall.SetTCPUserTimeout(tcpConn, kp.Timeout); err != nil {
 			return nil, connectionErrorf(false, err, "transport: failed to set TCP_USER_TIMEOUT: %v", err)
 		}
 	}
@@ -269,7 +289,7 @@ func NewServerTransport(conn net.Conn, config *ServerConfig) (_ ServerTransport,
 		fc:                &trInFlow{limit: uint32(icwz)},
 		state:             reachable,
 		activeStreams:     make(map[uint32]*ServerStream),
-		stats:             config.StatsHandler,
+		stats:             istats.NewCombinedHandler(config.StatsHandlers...),
 		kp:                kp,
 		idle:              time.Now(),
 		kep:               kep,
