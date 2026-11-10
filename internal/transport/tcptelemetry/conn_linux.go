@@ -24,6 +24,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,6 +48,8 @@ type Conn struct {
 	labels []string
 	// interval is the nominal period of per-connection metrics collection.
 	interval time.Duration
+	// latencyPeriod is the number of writes between two sampled writes.
+	latencyPeriod int
 
 	closeOnce sync.Once
 	// Each flag is true if at least one metric of the corresponding category
@@ -64,6 +67,34 @@ type Conn struct {
 	prev tcpInfoCounters
 	// closed is set when the connection is closed.
 	closed bool
+
+	// writeMu guards the fields below. It serializes writes when per-write
+	// latency metrics are enabled so that seqNo stays in sync with the byte
+	// sequence of the socket.
+	writeMu sync.Mutex
+	// seqNo is the number of bytes written to the socket since timestamping
+	// was enabled (modulo 2^32). It matches the IDs reported by the kernel
+	// with SOF_TIMESTAMPING_OPT_ID_TCP.
+	seqNo uint32
+	// writesCounter is the number of writes since the last sampled write.
+	writesCounter int
+
+	// errQueueMu guards the fields below. It serializes reads of the socket
+	// error queue.
+	errQueueMu sync.Mutex
+	// tracedBuffers are the sampled writes waiting for timestamps, in write
+	// order.
+	tracedBuffers []*tracedBuffer
+	// errQueueOOB is the buffer used to receive control messages from the
+	// error queue. It is allocated on first use.
+	errQueueOOB []byte
+	// numTracedBuffers is len(tracedBuffers). It is updated while holding
+	// errQueueMu, and read atomically without holding it to cheaply decide
+	// whether the error queue must be drained.
+	numTracedBuffers atomic.Int32
+	// errQueueClosed is set when the connection is closed, after which the
+	// error queue is not read anymore and no write is traced.
+	errQueueClosed bool
 }
 
 // tcpInfoCounters holds the values of the cumulative TCP_INFO counters at the
@@ -79,6 +110,11 @@ type tcpInfoCounters struct {
 // WrapConn returns a net.Conn that records the TCP telemetry metrics enabled
 // in recorder for conn. conn is returned unchanged if recorder is nil, if conn
 // is not a *net.TCPConn, or if no TCP telemetry metric is enabled.
+//
+// Per-write latency metrics (grpc.tcp.sender_latency and
+// grpc.tcp.transfer_latency) require SOF_TIMESTAMPING_OPT_ID_TCP, available
+// since Linux 6.2. On older kernels, they are disabled for the connection and
+// this is only logged at verbosity level 2; the other metrics are unaffected.
 func WrapConn(conn net.Conn, recorder estats.MetricsRecorder) net.Conn {
 	if recorder == nil {
 		return conn
@@ -109,12 +145,27 @@ func WrapConn(conn net.Conn, recorder estats.MetricsRecorder) net.Conn {
 		senderLatency.Descriptor(),
 		transferLatency.Descriptor(),
 	)
+	latencyPeriod := LatencyRecordPeriod
+	if latencyPeriod <= 0 {
+		enableWriteLatencyMetrics = false
+	}
 	if !enableConnMetrics && !enableOpMetrics && !enableWriteLatencyMetrics {
 		return conn
 	}
 	rawConn, err := tcpConn.SyscallConn()
 	if err != nil {
 		return conn
+	}
+	if enableWriteLatencyMetrics {
+		if err := enableTimestamping(rawConn); err != nil {
+			if logger.V(2) {
+				logger.Infof("tcptelemetry: disabling per-write latency metrics for connection %v -> %v: %v", tcpConn.LocalAddr(), tcpConn.RemoteAddr(), err)
+			}
+			enableWriteLatencyMetrics = false
+			if !enableConnMetrics && !enableOpMetrics {
+				return conn
+			}
+		}
 	}
 
 	labels := extractAddressLabels(tcpConn.LocalAddr(), tcpConn.RemoteAddr())
@@ -128,6 +179,12 @@ func WrapConn(conn net.Conn, recorder estats.MetricsRecorder) net.Conn {
 		enableConnMetrics:         enableConnMetrics,
 		enableOpMetrics:           enableOpMetrics,
 		enableWriteLatencyMetrics: enableWriteLatencyMetrics,
+		latencyPeriod:             latencyPeriod,
+	}
+	if enableWriteLatencyMetrics {
+		// Start at a random point of the sampling period so that writes of
+		// connections created at the same time are not sampled together.
+		c.writesCounter = rand.IntN(latencyPeriod)
 	}
 	if enableOpMetrics {
 		connectionsCreated.Record(recorder, 1, c.labels...)
@@ -173,39 +230,106 @@ func (c *Conn) SyscallConn() (syscall.RawConn, error) {
 
 // ReadOnReady implements readyreader.Reader.
 //
-// Each call that reads data counts as one read syscall.
+// Each call that reads data counts as one read syscall. While sampled writes
+// are waiting for timestamps, each call also performs a non-blocking
+// recvmsg(MSG_ERRQUEUE) to read them.
 func (c *Conn) ReadOnReady(bufSize int, pool mem.BufferPool) (*[]byte, int, error) {
-	buf, n, err := c.reader.ReadOnReady(bufSize, pool)
-	if n > 0 {
-		c.recordRead(n)
+	var retryDelay time.Duration
+	for {
+		buf, n, err := c.reader.ReadOnReady(bufSize, pool)
+		if n > 0 {
+			c.recordRead(n)
+		}
+		c.maybeDrainErrQueue()
+		if n == 0 && err != nil {
+			retry, rerr := c.recoverFromNotPollable(err, &retryDelay)
+			if retry {
+				continue
+			}
+			err = rerr
+		}
+		return buf, n, err
 	}
-	return buf, n, err
 }
 
 // Read implements net.Conn.
 //
 // Each call that reads data counts as one read syscall, i.e. read syscalls are
-// counted at the net.Conn boundary.
+// counted at the net.Conn boundary. While sampled writes are waiting for
+// timestamps, each call also performs a non-blocking recvmsg(MSG_ERRQUEUE) to
+// read them.
 func (c *Conn) Read(b []byte) (int, error) {
-	n, err := c.TCPConn.Read(b)
-	if n > 0 {
-		c.recordRead(n)
+	var retryDelay time.Duration
+	for {
+		n, err := c.TCPConn.Read(b)
+		if n > 0 {
+			c.recordRead(n)
+		}
+		c.maybeDrainErrQueue()
+		if n == 0 && err != nil {
+			retry, rerr := c.recoverFromNotPollable(err, &retryDelay)
+			if retry {
+				continue
+			}
+			err = rerr
+		}
+		return n, err
 	}
-	return n, err
 }
 
 // Write implements net.Conn.
 //
 // Each call that writes data counts as one write syscall, i.e. write syscalls
 // are counted at the net.Conn boundary, even though the underlying
-// *net.TCPConn may issue several write(2) calls on partial writes.
+// *net.TCPConn may issue several write(2) calls on partial writes. Writes
+// sampled for per-write latency metrics are split in up to three chunks, each
+// counted as a separate write syscall. While sampled writes are waiting for
+// timestamps (at most tracedBufferTimeout), each call also performs a
+// non-blocking recvmsg(MSG_ERRQUEUE) to read them.
 func (c *Conn) Write(b []byte) (int, error) {
+	if !c.enableWriteLatencyMetrics {
+		return c.write(b)
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.maybeDrainErrQueue()
+	if len(b) == 0 {
+		return c.write(b)
+	}
+	c.writesCounter++
+	if c.writesCounter < c.latencyPeriod {
+		n, err := c.write(b)
+		c.seqNo += uint32(n)
+		return n, err
+	}
+	c.writesCounter = 0
+	if c.numTracedBuffers.Load() >= maxPendingTracedBuffers {
+		// Too many sampled writes are waiting for timestamps: skip this one.
+		n, err := c.write(b)
+		c.seqNo += uint32(n)
+		return n, err
+	}
+	n, err := c.sampledWriteLocked(b)
+	c.drainErrQueue()
+	return n, err
+}
+
+// write writes b to the underlying connection and records op metrics.
+func (c *Conn) write(b []byte) (int, error) {
 	n, err := c.TCPConn.Write(b)
-	if c.enableOpMetrics && len(b) > 0 && n > 0 {
-		syscallWrites.Record(c.recorder, 1, c.labels...)
-		writeSize.Record(c.recorder, float64(len(b)), c.labels...)
+	if len(b) > 0 && n > 0 {
+		c.recordWrite(len(b))
 	}
 	return n, err
+}
+
+// recordWrite records op metrics for a write syscall offering size bytes.
+func (c *Conn) recordWrite(size int) {
+	if !c.enableOpMetrics {
+		return
+	}
+	syscallWrites.Record(c.recorder, 1, c.labels...)
+	writeSize.Record(c.recorder, float64(size), c.labels...)
 }
 
 // ReadFrom implements io.ReaderFrom. It overrides the method promoted from
@@ -237,6 +361,10 @@ func (c *Conn) Close() error {
 			c.collectTCPInfoLocked(true)
 		}
 		c.tcpInfoMu.Unlock()
+		if c.enableWriteLatencyMetrics {
+			// This must happen before the socket is closed.
+			c.closeErrQueue()
+		}
 		if c.enableOpMetrics {
 			connectionCount.Record(c.recorder, -1, c.labels...)
 		}
@@ -265,6 +393,7 @@ func (c *Conn) onTimer() {
 		return
 	}
 	c.collectTCPInfoLocked(false)
+	c.maybeDrainErrQueue()
 	// Subsequent delays are in [0.9, 1.1) * interval.
 	c.timer.Reset(time.Duration((0.90 + 0.20*rand.Float64()) * float64(c.interval)))
 }
